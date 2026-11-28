@@ -15,8 +15,12 @@ pytestmark = pytest.mark.skipif(os.environ.get('SHARPA_ROS_TEST') != '1',
                                 reason='Set SHARPA_ROS_TEST=1 in a sourced ROS environment')
 
 
-@pytest.mark.parametrize('with_arms, arm_method', [(False, None), (True, 'linear'), (True, 'ruckig')])
-def test_mock_drivers_receive_solver_commands_and_cleanup(with_arms, arm_method, monkeypatch, tmp_path):
+@pytest.mark.parametrize('with_arms, arm_method, use_pedals', [
+    (False, None, False), (True, 'linear', False), (True, 'ruckig', False),
+    (True, 'quintic', True),
+])
+def test_mock_drivers_receive_solver_commands_and_cleanup(
+        with_arms, arm_method, use_pedals, monkeypatch, tmp_path):
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -32,7 +36,10 @@ def test_mock_drivers_receive_solver_commands_and_cleanup(with_arms, arm_method,
     args = NS(config=None, backend='ros', duration=0., command_hz=20., adb=None, serial=None,
               publish_hz=100., interpolation_horizon_ms=50.,
               viewer=False, viewer_port=9219, startup_timeout=30.,
-              crx_namespace='crx5ia', sharpa_namespace='sharpa')
+              crx_namespace='crx5ia', sharpa_namespace='sharpa', pedals=use_pedals)
+    if use_pedals:
+        from teleoperation import pedals
+        monkeypatch.setattr(pedals, 'PedalInput', lambda: NS(close=lambda: None))
     source = SyntheticBimanualInput(100)
     flow, _ = build_flow(args, with_arms=with_arms, source=source)
     launches = [['ros2', 'launch', 'dual_sharpa_wave', 'dual_sharpa.launch.py',
@@ -65,6 +72,11 @@ def test_mock_drivers_receive_solver_commands_and_cleanup(with_arms, arm_method,
         assert len(flow.pair_solver.ready) == 2
         assert all(worker['maxtime'] == .030 for worker in flow.pair_solver.ready)
         source.open()
+        if use_pedals:
+            assert flow.step(source.read()) is None and flow.backend is None
+            assert all(not values for values in received.values())
+            flow.on_pedal('resume')
+            assert flow.step(source.read()) is None  # discard pre-resume sample
         assert flow.step(source.read()) is None  # connect and seed; no target publication
         assert flow.backend is not None
         assert all(not values for values in received.values())
@@ -93,12 +105,34 @@ def test_mock_drivers_receive_solver_commands_and_cleanup(with_arms, arm_method,
         stamp_sets = [{(msg.header.stamp.sec, msg.header.stamp.nanosec) for msg in values}
                       for values in received.values()]
         assert len(set.intersection(*stamp_sets)) >= .9 * min(map(len, stamp_sets))
-        flow.backend.pause_tracking()
+        if use_pedals:
+            flow.on_pedal('pause')
+        else:
+            flow.backend.pause_tracking()
         time.sleep(.1)
         counts = {topic: len(values) for topic, values in received.items()}
         time.sleep(.3)
         assert counts == {topic: len(values) for topic, values in received.items()}
-        assert flow.backend.resume_tracking()
+        if use_pedals:
+            assert flow.step(source.read()) is None  # fresh tracking alone cannot resume
+            flow.on_pedal('resume')
+            assert flow.step(source.read()) is None
+            before = flow.command_count
+            for _ in range(10):
+                flow.step(source.read())
+                time.sleep(flow.period)
+            assert flow.command_count > before and not flow.pedal_paused
+            assert all(len(received[t]) > count for t, count in counts.items())
+            flow.on_pedal('exit')
+            assert flow.backend._stopped
+            time.sleep(.1)
+            counts = {topic: len(values) for topic, values in received.items()}
+            flow.on_pedal('resume')
+            assert flow.step(source.read()) is None
+            time.sleep(.3)
+            assert counts == {topic: len(values) for topic, values in received.items()}
+        else:
+            assert flow.backend.resume_tracking()
     finally:
         flow.close()
         executor.shutdown()

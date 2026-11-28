@@ -154,6 +154,79 @@ The two `run_*_joint_teleop.py` preview commands also accept:
 | `--viewer-port 9220` | Open the viewer on a different port. |
 | `--no-viewer` | Run without the desktop viewer. |
 
+### Three-pedal control for hands or arms and hands
+
+The commissioned PCsensor FootSwitch (`3553:b001`) sends **A / B / C** from left / middle /
+right (Linux codes 30 / 48 / 46). Opt in with **`--pedals`** on
+`scripts/run_sharpa_joint_teleop.py` or `scripts/run_crx_sharpa_joint_teleop.py`;
+it works in preview and ROS modes. Other footswitch
+programming must be checked before use. Without this flag, the original behavior remains.
+
+| Pedal | Action |
+| --- | --- |
+| Left / A | Start or resume, after fresh tracking of both hands. Pressing while already running does nothing. |
+| Middle / B | Pause position teleop; request a measured hold when feedback is available, then stop the command stream. |
+| Right / C | Stop and exit the session. Restart the command to use teleop again. |
+
+Pedal mode **starts paused**. Press Start tracking in Quest, show both hands, then press
+left. Resume recalibrates from the current measured robot pose and a new Quest frame.
+Tracking/feedback loss pauses and requires another left press; it does not auto-resume.
+A disconnected pedal or input fault ends the session. The reader runs independently of
+the solver; pause/exit invalidate in-flight results and pending output interpolation.
+Held-key repeats do not retrigger actions. These are software controls, not a power cut
+or safety-rated E-stop, and they do not disable motors or change stiffness gains.
+On the combined entrypoint, pause and exit affect both arms and both hands.
+The terminal prints `Pedals: PAUSED`, `RESUMING`, `RUNNING`, or `EXIT`.
+
+One-time device permissions, from this checkout (the operator must be in `plugdev`, or
+have the desktop session's `uaccess` permission):
+
+```bash
+sudo install -m 0644 scripts/udev/70-sharpa-pedals.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+Unplug/replug **only the pedal's USB cable**. Do not run teleop with sudo. The rule applies
+only to this FootSwitch vendor/product, and grants no access to ordinary keyboards.
+Close pedal diagnostics first: the teleop reader exclusively grabs the pedal event devices
+so their keys do not reach the focused terminal/browser. Missing permissions, absent device,
+or another reader's grab refuses startup; there is no fallback to uncontrolled output.
+
+Validate with the robot drivers stopped:
+
+```bash
+env -u PYTHONPATH -u LD_LIBRARY_PATH .venv/bin/python scripts/run_sharpa_joint_teleop.py \
+  --backend preview --pedals
+```
+
+Verify: no virtual movement before left; left enables tracking; middle holds the virtual
+pose while your hands move; left resumes; right exits. Then, with the ROS environment
+activated and both hand drivers ready, use:
+
+```bash
+.venv/bin/python scripts/run_sharpa_joint_teleop.py --backend ros --pedals
+```
+
+For both arms and hands, first check the same pedal sequence in preview:
+
+```bash
+env -u PYTHONPATH -u LD_LIBRARY_PATH .venv/bin/python scripts/run_crx_sharpa_joint_teleop.py \
+  --backend preview --pedals
+```
+
+With the combined robot drivers ready and the ROS environment activated:
+
+```bash
+.venv/bin/python scripts/run_crx_sharpa_joint_teleop.py --backend ros --pedals
+```
+
+The combined entrypoint retains its default bilateral thumb/ring pinch-stop. A pinch
+stop ends the session and cannot be resumed with the left pedal; restart the command.
+The hands-only script does not support pinch-stop. `--pedals` requires live Quest input
+and is rejected with `--synthetic-frames`. Ctrl+C remains available with or without pedals.
+Test actual stopping and resuming in clear space before use with objects; offline and
+mock tests do not establish physical standstill or stopping distance.
+
 ## Project Overview
 
 This project builds on [retargeting](https://github.com/Mingrui-Yu/retargeting)

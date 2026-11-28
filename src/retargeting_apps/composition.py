@@ -339,7 +339,7 @@ def build_execution_flow(config: Any) -> ExecutionFlow | BimanualExecutionFlow:
     )
 
 
-def build_bimanual_execution_flow(config: dict[str, Any], *, source=None) -> BimanualExecutionFlow:
+def build_bimanual_execution_flow(config: dict[str, Any], *, source=None, pedals=None) -> BimanualExecutionFlow:
     """Compose synchronized Quest solving; open devices only when the flow runs."""
     setup = config["bimanual"]
     detection, input_data = _resolve_input_config(config)
@@ -419,6 +419,7 @@ def build_bimanual_execution_flow(config: dict[str, Any], *, source=None) -> Bim
         command_hz=backend.command_hz, duration=float(setup.get("duration", 0.0)),
         arm_output_filters=arm_filters, hand_output_filters=hand_filters,
         robot_dofs=robot_dofs, arm_dofs=arm_dofs, command_limiters=command_limiters,
+        pedals=pedals,
     )
 
 
