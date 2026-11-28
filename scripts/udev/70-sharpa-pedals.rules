@@ -1,0 +1,2 @@
+# Narrow PCsensor FootSwitch access for the desktop operator; never all input devices.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="3553", ATTRS{idProduct}=="b001", GROUP="plugdev", MODE="0660", TAG+="uaccess"

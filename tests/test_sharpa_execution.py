@@ -25,6 +25,39 @@ def arguments(**overrides):
     return NS(**values)
 
 
+@pytest.mark.parametrize('with_arms', [False, True])
+def test_pedal_preview_uses_real_solvers_only_after_start(monkeypatch, with_arms):
+    from teleoperation import pedals
+
+    reader = NS(start=lambda callback: None, close=lambda: None)
+    monkeypatch.setattr(pedals, 'PedalInput', lambda: reader)
+    source = SyntheticBimanualInput(frames=12, max_age_s=10.)
+    flow, _ = build_flow(arguments(pedals=True), with_arms=with_arms, source=source)
+    try:
+        flow.start_solver()
+        source.open()
+        assert flow.step(source.read()) is None
+        assert not flow.pipeline.initialized and flow.command_count == 0
+        flow.on_pedal('resume')
+        assert flow.step(source.read()) is None  # reset / discard pre-resume sample
+        result = flow.step(source.read())
+        assert result is not None
+        assert result.qpos.shape == (56 if with_arms else 44,)
+        assert flow.command_count == 1
+        flow.on_pedal('pause')
+        assert flow.step(source.read()) is None
+        assert flow.command_count == 1
+        flow.on_pedal('resume')
+        assert flow.step(source.read()) is None
+        assert flow.step(source.read()) is not None
+        assert flow.command_count == 2
+        flow.on_pedal('exit')
+        assert flow.step(source.read()) is None
+        assert flow.command_count == 2
+    finally:
+        flow.close()
+
+
 def webxr_hand_sample(side, wrist_rotation, curl=0.):
     """Independent WebXR skeleton: fingers along -Z, flexion toward palm -Y."""
     rotation = Rotation.from_euler('xyz', wrist_rotation, degrees=True)
@@ -215,6 +248,7 @@ def test_measured_56_dim_seed_pause_and_recovery(monkeypatch, request):
     (True, [], ('ros', 20., 100., 50., 'dual-thumb-ring-pinch', 2.)),
     (True, ['--command-hz', '40'], ('ros', 40., 100., 50., 'dual-thumb-ring-pinch', 2.)),
     (False, [], ('preview', 20., 100., None, 'none', 2.)),
+    (True, ['--pedals'], ('ros', 20., 100., 50., 'dual-thumb-ring-pinch', 2.)),
     (True, ['--backend', 'preview', '--command-hz', '40', '--publish-hz', '80',
             '--interpolation-horizon-ms', '25', '--stop-gesture', 'none',
             '--stop-gesture-hold-s', '3'], ('preview', 40., 80., 25., 'none', 3.)),
@@ -236,6 +270,7 @@ def test_cli_defaults_and_overrides_without_devices(monkeypatch, with_arms, over
         'backend', 'command_hz', 'publish_hz', 'interpolation_horizon_ms',
         'stop_gesture', 'stop_gesture_hold_s')) == expected
     assert captured['with_arms'] == with_arms and captured['source'] is None
+    assert captured['pedals'] == ('--pedals' in overrides)
     assert events == ['run', 'close']
 
 

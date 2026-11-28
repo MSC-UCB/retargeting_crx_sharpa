@@ -164,6 +164,59 @@ def test_watchdog_holds_once_and_recovery_seeds_current_feedback(backend):
         b.execute(np.zeros(56))
 
 
+def test_combined_pedals_hold_all_channels_and_resume_from_measured_pose(backend):
+    from teleoperation.bimanual import BimanualRetargetedFrame
+    from teleoperation.bimanual_execution import BimanualExecutionFlow
+    from test_bimanual_execution import Pipeline, sample
+
+    b = backend
+    ready(b)
+    pipeline = Pipeline()
+    pipeline.step = lambda _: BimanualRetargetedFrame(
+        left_qpos=np.full(28, .2), right_qpos=np.full(28, .3),
+        left_observation=None, right_observation=None)
+    flow = BimanualExecutionFlow(
+        source=NS(max_age_s=2.), pipeline=pipeline, initial_qpos=np.zeros(56),
+        robot_dofs=(28, 28), arm_dofs=(6, 6), backend_factory=lambda: b,
+        pedals=NS())
+    assert flow.step(sample(1)) is None and flow.backend is None
+    assert all(not msgs for msgs in b.sent.values())
+    flow.on_pedal('resume')
+    flow.step(sample(2))  # discard resume frame
+    flow.step(sample(3))  # connect, then discard startup frame
+    flow.step(sample(4))
+    assert set(b.sent) == {'arms', 'left_hand', 'right_hand'}
+    assert all(len(msgs) == 1 for msgs in b.sent.values())
+
+    flow.on_pedal('pause')
+    for key, (_, indices) in b.channels.items():
+        assert len(b.sent[key]) == 2  # one hold, no continuing target stream
+        np.testing.assert_array_equal(b.sent[key][-1].position, b._actual[indices])
+    assert flow.step(sample(5)) is None
+    assert all(len(msgs) == 2 for msgs in b.sent.values())
+
+    # A single stale hand blocks resumption of BOTH arms as well as the hands.
+    b._feedback['right_hand']['advanced'] = time.monotonic() - 1
+    flow.on_pedal('resume')
+    assert flow.step(sample(6)) is None and flow.pedal_paused
+    b._actual[:] = .15
+    b._feedback['right_hand']['advanced'] = time.monotonic()
+    flow.step(sample(7))
+    assert all(len(msgs) == 2 for msgs in b.sent.values())  # no automatic resume
+    flow.on_pedal('resume')
+    assert flow.step(sample(8)) is None
+    assert flow.step(sample(9)) is not None
+    np.testing.assert_array_equal(pipeline.seeds[-2:], np.full((2, 28), .15))
+    assert all(len(msgs) == 3 for msgs in b.sent.values())
+
+    flow.on_pedal('exit')
+    assert b._stopped
+    assert all(len(msgs) == 4 for msgs in b.sent.values())
+    flow.on_pedal('resume')
+    assert flow.step(sample(10)) is None
+    assert all(len(msgs) == 4 for msgs in b.sent.values())
+
+
 def test_close_is_idempotent_and_does_not_shutdown_global_ros(backend):
     b = backend
     ready(b)

@@ -14,7 +14,7 @@ class BimanualExecutionFlow:
                  hand_output_filters: tuple[QposOutputFilter, QposOutputFilter] | None = None,
                  robot_dofs=(22, 22), arm_dofs=(6, 6),
                  command_limiters: tuple[QposCommandLimiter, QposCommandLimiter] | None = None,
-                 stop_gesture=None):
+                 stop_gesture=None, pedals=None):
         if not np.isfinite(command_hz) or command_hz <= 0:
             raise ValueError("command_hz must be positive")
         if not np.isfinite(duration) or duration < 0:
@@ -65,6 +65,103 @@ class BimanualExecutionFlow:
         self.stop_reason = None
         self.stop_observer = None
         self._last_stop_report = None
+        self.pedals = pedals
+        self._operator_lock = threading.RLock()
+        self.pedal_paused = pedals is not None
+        self.pedal_status = 'PAUSED: left=start/resume, middle=pause, right=exit' if pedals else 'off'
+        self._pedal_epoch = 0
+        self._pedal_reset_pending = False
+        self._pedal_sample_at = self._pedal_sample_sequence = None
+        self._pedal_exit = threading.Event()
+        self._pedal_fault = None
+
+    def on_pedal(self, action, reason='pedal'):
+        """Input-thread callback: gate output before touching backend/solver peers.
+
+        The operator lock also encloses final command submission, never a solve. An
+        interrupted solve cannot publish after pause/resume because its epoch is obsolete.
+        """
+        if action not in ('resume', 'pause', 'exit', 'fault'):
+            raise ValueError(f'Unknown pedal action: {action}')
+        with self._operator_lock:
+            if self.pedals is None or self._closed or self._pedal_exit.is_set():
+                return
+            if action == 'resume':
+                if not self.pedal_paused:
+                    return
+                if (self.stop_latched.is_set() or self._duration_expired.is_set()
+                        or self._pedal_sample_at is None
+                        or time.monotonic() - self._pedal_sample_at > self.timeout):
+                    self.pedal_status = 'PAUSED: fresh tracking of both hands required; press left again'
+                else:
+                    self._pedal_epoch += 1
+                    self._pedal_reset_pending = True
+                    self.pedal_paused = False
+                    self.pedal_status = 'RESUMING: recalibrating from current pose'
+            else:
+                self.pedal_paused = True
+                self._pedal_epoch += 1
+                self._pedal_reset_pending = True
+                self.pedal_status = f'PAUSED: {reason}; left resumes'
+                if action in ('exit', 'fault'):
+                    self._pedal_exit.set()
+                    self._pedal_fault = reason if action == 'fault' else None
+                    self.pedal_status = f'EXIT: {reason}'
+                try:
+                    if self.backend is not None:
+                        if self._pedal_exit.is_set():
+                            self.backend.request_stop(reason)
+                        else:
+                            self.backend.pause_tracking()
+                except Exception as exc:
+                    self._pedal_fault = f'Pedal stop failed: {exc}'
+                    self._pedal_exit.set()
+                    self.pedal_status = self._pedal_fault
+                finally:
+                    if self._pedal_exit.is_set() and self.pair_solver is not None:
+                        self.pair_solver.cancel()
+            print(f'Pedals: {self.pedal_status}', flush=True)
+
+    def _pedal_step(self, sample):
+        """Track fresh input even while paused; resume only after an explicit left press."""
+        with self._operator_lock:
+            if not sample.complete:
+                self._pedal_sample_at = None
+                if not self.pedal_paused:
+                    self.on_pedal('pause', 'tracking lost')
+            elif (sample.source_index is not None
+                  and (self._pedal_sample_sequence is None
+                       or sample.source_index > self._pedal_sample_sequence)):
+                self._pedal_sample_sequence = sample.source_index
+                stamp = getattr(getattr(sample.left, 'raw', None), 'received_monotonic_ns', None)
+                age = 0. if stamp is None else (time.monotonic_ns() - stamp) / 1e9
+                if 0. <= age <= getattr(self.source, 'max_age_s', self.timeout):
+                    self._pedal_sample_at = time.monotonic()
+                else:
+                    self._pedal_sample_at = None
+                    if not self.pedal_paused:
+                        self.on_pedal('pause', 'stale tracking')
+            if self._pedal_blocked():
+                return None
+            if self._pedal_reset_pending:
+                if self.backend is not None and self.backend.resume_tracking() is False:
+                    self.on_pedal('pause', 'feedback not ready; resume refused')
+                    return None
+                self.pipeline.reset()
+                self.tracking_paused = False
+                self._recovery_started = self._recovery_sequence = None
+                self.last_sequence = sample.source_index
+                self.last_command_at = time.monotonic()
+                self._pedal_reset_pending = False
+                self.pedal_status = 'RUNNING: middle pauses, right exits'
+                print(f'Pedals: {self.pedal_status}', flush=True)
+                return None  # Resume setup may block; calibrate on a NEW sample.
+            return self._pedal_epoch
+
+    def _pedal_blocked(self, epoch=None):
+        return self.pedals is not None and (
+            self.pedal_paused or self._pedal_exit.is_set()
+            or (epoch is not None and epoch != self._pedal_epoch))
 
     def latch_gesture_stop(self):
         """Gate output before cancelling workers; never resume this session."""
@@ -156,6 +253,9 @@ class BimanualExecutionFlow:
             return None
         if self._check_stop_gesture(sample) or self.stop_latched.is_set():
             return None
+        pedal_epoch = self._pedal_step(sample) if self.pedals is not None else 0
+        if pedal_epoch is None:
+            return None
         if self.pair_solver is not None and not self.pair_solver.started:
             self.start_solver()
             # Direct step callers must also discard input captured before startup.
@@ -192,7 +292,13 @@ class BimanualExecutionFlow:
             return None
         if not self.pipeline.initialized:
             if self.backend is None and self.backend_factory is not None:
-                self.backend = self.backend_factory()
+                backend = self.backend_factory()
+                with self._operator_lock:
+                    self.backend = backend
+                    if self._pedal_exit.is_set():
+                        backend.request_stop('Pedal exit during startup')
+                    elif self._pedal_blocked(pedal_epoch):
+                        backend.pause_tracking()
                 # Startup may take seconds. Acquire a new frame before calibration.
                 return None
             seed = self._last_qpos if self.backend is None else self.backend.get_joint_pos()
@@ -214,7 +320,7 @@ class BimanualExecutionFlow:
         try:
             result = self.pipeline.step(sample)
         except RuntimeError:
-            if self._duration_expired.is_set() or self.stop_latched.is_set():
+            if self._duration_expired.is_set() or self.stop_latched.is_set() or self._pedal_exit.is_set():
                 return None
             if self.pair_solver is not None and self.backend is not None:
                 self.backend.request_stop('Parallel retargeting solver failed')
@@ -231,30 +337,36 @@ class BimanualExecutionFlow:
             self.pipeline.left_retargeter.previous_qpos = self._last_qpos[self.robot_slices[0]].copy()
             self.pipeline.right_retargeter.previous_qpos = self._last_qpos[self.robot_slices[1]].copy()
             return None
-        result = self._filter_commands(result)
-        if self.backend is not None:
-            if hasattr(self.backend, 'assert_tracking') and self.backend.assert_tracking() is False:
-                self._pause_tracking()
+        with self._operator_lock:
+            if self._pedal_blocked(pedal_epoch):
                 return None
-            try:
-                if self.stop_latched.is_set() or self._duration_expired.is_set():
-                    return None
-                self.backend.execute(result.qpos)
-            except RuntimeError:
-                if self._duration_expired.is_set() or self.stop_latched.is_set():
-                    return None
+            result = self._filter_commands(result)
+            if self.backend is not None:
                 if hasattr(self.backend, 'assert_tracking') and self.backend.assert_tracking() is False:
                     self._pause_tracking()
                     return None
-                raise
-        self.command_count += 1
-        self._last_qpos = result.qpos.copy()
-        self.last_command_at = time.monotonic()
+                try:
+                    if self.stop_latched.is_set() or self._duration_expired.is_set():
+                        return None
+                    self.backend.execute(result.qpos)
+                except RuntimeError:
+                    if self._duration_expired.is_set() or self.stop_latched.is_set():
+                        return None
+                    if hasattr(self.backend, 'assert_tracking') and self.backend.assert_tracking() is False:
+                        self._pause_tracking()
+                        return None
+                    raise
+            self.command_count += 1
+            self._last_qpos = result.qpos.copy()
+            self.last_command_at = time.monotonic()
         if self.observer is not None:
             self.observer(result)
         return result
 
     def _pause_tracking(self):
+        if self.pedals is not None:
+            self.on_pedal('pause', 'tracking or feedback lost')
+            return  # Never auto-resume a pedal session when tracking returns.
         self._recovery_started = None
         self._recovery_sequence = None
         if self.started_at is None or self.tracking_paused:
@@ -274,26 +386,37 @@ class BimanualExecutionFlow:
 
     def run(self):
         try:
+            if self.pedals is not None:
+                self.pedals.start(self.on_pedal)
+                print(f'Pedals: {self.pedal_status}', flush=True)
             self.start_solver()
             self.source.open()
             next_command = time.monotonic()
             last_report = 0.
             while True:
                 now = time.monotonic()
+                if self._pedal_exit.is_set():
+                    if self._pedal_fault:
+                        raise RuntimeError(self._pedal_fault)
+                    return
                 if self._duration_expired.is_set():
                     print("Quest session duration reached; stopping teleoperation.", flush=True)
                     return
                 self._check_stop_gesture()
                 if self.stop_gesture is not None and self.stop_gesture.finished:
                     return
-                if (not self.stop_latched.is_set()
-                        and self.backend is not None and self.started_at is not None):
-                    if now - self.started_at > .5:
-                        if self.backend.assert_tracking() is False and not self.tracking_paused:
+                with self._operator_lock:
+                    # step() must resume the backend before checking its paused state
+                    # or command age from before the operator's pause.
+                    if (not self.stop_latched.is_set() and not self._pedal_blocked()
+                            and not self._pedal_reset_pending
+                            and self.backend is not None and self.started_at is not None):
+                        if now - self.started_at > .5:
+                            if self.backend.assert_tracking() is False and not self.tracking_paused:
+                                self._pause_tracking()
+                        reference = self.last_command_at if self.last_command_at is not None else self.started_at
+                        if not self.tracking_paused and now - reference > self.timeout:
                             self._pause_tracking()
-                    reference = self.last_command_at if self.last_command_at is not None else self.started_at
-                    if not self.tracking_paused and now - reference > self.timeout:
-                        self._pause_tracking()
                 if now >= next_command:
                     try:
                         sample = self.source.read()
@@ -308,17 +431,23 @@ class BimanualExecutionFlow:
                     print(f"Quest frames={getattr(stats, 'accepted', 0)} "
                           f"initialized={self.pipeline.initialized} paused={self.tracking_paused} "
                           f"sequence={self.last_sequence} commands={self.command_count} "
-                          f"stale={self.stale_count} solve_ms={self.last_solve_ms:.1f}", flush=True)
+                          f"stale={self.stale_count} solve_ms={self.last_solve_ms:.1f} "
+                          f"pedals={self.pedal_status}", flush=True)
                     last_report = now
                 time.sleep(.002)
+        except RuntimeError:
+            if not self._pedal_exit.is_set() or self._pedal_fault:
+                raise
         finally:
             self.close()
 
     def close(self):
         """Stop output first; always reap solver processes and close acquisition."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._operator_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.pedal_paused = self.pedals is not None
         if self._duration_timer is not None:
             self._duration_timer.cancel()
             self._duration_timer.join()
@@ -330,4 +459,8 @@ class BimanualExecutionFlow:
                 if self.pair_solver is not None:
                     self.pair_solver.close()
             finally:
-                self.source.close()
+                try:
+                    self.source.close()
+                finally:
+                    if self.pedals is not None:
+                        self.pedals.close()

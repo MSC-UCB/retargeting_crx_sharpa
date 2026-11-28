@@ -5,6 +5,7 @@ import math
 
 
 def build_flow(args, *, with_arms, source=None):
+    use_pedals = getattr(args, 'pedals', False)
     gesture = getattr(args, 'stop_gesture', 'none')
     if gesture not in ('none', 'dual-thumb-ring-pinch'):
         raise ValueError('Unknown stop gesture')
@@ -31,7 +32,12 @@ def build_flow(args, *, with_arms, source=None):
     config['backend']['command_hz'] = args.command_hz
     config['input'].update(adb=args.adb, serial=args.serial)
     config['viewer'].update(enabled=args.viewer, port=args.viewer_port, wait_for_client=False)
-    flow = build_bimanual_execution_flow(config, source=source)
+    pedals = None
+    if use_pedals:
+        from teleoperation.pedals import PedalInput
+
+        pedals = PedalInput()
+    flow = build_bimanual_execution_flow(config, source=source, pedals=pedals)
     if gesture != 'none':
         from teleoperation.stop_gesture import GestureStopDetector, StopGestureConfig
 
@@ -63,7 +69,7 @@ def build_flow(args, *, with_arms, source=None):
             startup_timeout=args.startup_timeout, target_timeout=flow.timeout,
             publish_hz=publish_hz, interpolation_horizon=horizon,
             crx_namespace=args.crx_namespace, sharpa_namespace=args.sharpa_namespace,
-            strict_stop=gesture != 'none',
+            strict_stop=gesture != 'none' or use_pedals,
         )
     return flow, config
 
@@ -76,6 +82,9 @@ def main(argv=None, *, with_arms=True):
     parser.add_argument('--config', default=None, help='Optional bimanual YAML')
     parser.add_argument('--adb', default=None, help='ADB executable; defaults to PATH discovery')
     parser.add_argument('--serial', default=None)
+    parser.add_argument('--pedals', action='store_true',
+                        help='PCsensor A/B/C for all selected arms/hands: start paused; left resumes, middle '
+                             'pauses, right exits. A readable pedal is required; no fallback.')
     parser.add_argument('--viewer', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--viewer-port', type=int, default=9219)
     parser.add_argument('--command-hz', type=float, default=20.)
@@ -97,6 +106,8 @@ def main(argv=None, *, with_arms=True):
     parser.add_argument('--stop-gesture-hold-s', type=float, default=2.,
                         help='Fresh bilateral pinch confirmation duration after output is latched (default: 2)')
     args = parser.parse_args(argv)
+    if args.pedals and args.synthetic_frames is not None:
+        parser.error('--pedals requires live Quest input')
     for name in ('command_hz', 'startup_timeout', 'publish_hz', 'stop_gesture_hold_s'):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f'{name} must be finite and positive')

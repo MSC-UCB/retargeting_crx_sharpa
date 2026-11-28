@@ -182,16 +182,19 @@ def test_cli_rejects_unsupported_before_devices(script,args):
     assert r.returncode==2 and 'error:' in r.stderr
 
 
-def test_composition_only_live_quest_and_arms(monkeypatch):
+@pytest.mark.parametrize('use_pedals', [False, True])
+def test_composition_only_live_quest_and_arms(monkeypatch, use_pedals):
     from retargeting_apps.sharpa_teleop import build_flow
     from test_sharpa_execution import arguments
     from retargeting_ros import sharpa_joint
-    args=arguments(backend='ros',stop_gesture='dual-thumb-ring-pinch',stop_gesture_hold_s=2.)
+    args=arguments(backend='ros',stop_gesture='dual-thumb-ring-pinch',stop_gesture_hold_s=2.,
+                   pedals=use_pedals)
     monkeypatch.setattr(sharpa_joint,'SharpaJointBackend',lambda **kw:NS(**kw))
     flow,_=build_flow(args,with_arms=True)
     try:
         assert flow.stop_gesture.config.hold_s==2
         assert flow.backend_factory().strict_stop
+        assert flow.pedal_paused == use_pedals
     finally:flow.close()
     with pytest.raises(ValueError,match='live Quest'):build_flow(args,with_arms=True,source=SyntheticBimanualInput())
     with pytest.raises(ValueError,match='live Quest'):build_flow(args,with_arms=False)
